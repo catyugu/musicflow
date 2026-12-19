@@ -100,7 +100,10 @@ def encode(
     started = time.perf_counter()
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=out.parent) as directory, TemporaryFile() as errors:
+        with (
+            TemporaryDirectory(dir=out.parent) as directory,
+            TemporaryFile(dir=out.parent) as errors,
+        ):
             pending = Path(directory) / "video.mp4"
             with subprocess.Popen(
                 [*command, str(pending)], stdin=subprocess.PIPE, stderr=errors

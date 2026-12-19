@@ -9,7 +9,6 @@ from the same document.
 from __future__ import annotations
 
 import logging
-import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -38,13 +37,8 @@ _JUMP_ATTRIBUTES = (
 _JUMP_ELEMENTS = (("segno", "segno"), ("coda", "coda"))
 
 
-def read_musicxml_score(path: Path, written_path: Path | None) -> Score:
+def read_musicxml_score(path: Path, written_path: Path) -> Score:
     """Read ``path`` as written MusicXML, writing the id-annotated copy to ``written_path``."""
-    if written_path is None:
-        with tempfile.TemporaryDirectory(prefix="musicflow-symbolic-") as directory:
-            annotated = Path(directory) / "written.musicxml"
-            write_normalized_musicxml(path, annotated)
-            return _read_annotated(annotated, path)
     write_normalized_musicxml(path, written_path)
     return _read_annotated(written_path, path)
 

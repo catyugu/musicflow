@@ -23,12 +23,12 @@ logger = logging.getLogger(__name__)
 __all__ = ["build_route", "load_score"]
 
 
-def load_score(path: Path, *, written_path: Path | None = None) -> Score:
+def load_score(path: Path, *, written_path: Path) -> Score:
     """Read a MusicXML or MXL score into the written-score model.
 
     ``written_path`` receives the id-annotated MusicXML the rest of the pipeline engraves, so the
     note identifiers of the returned score exist in that file (and in the SVG Verovio draws from
-    it).
+    it). The caller owns that file's location: nothing here invents a scratch directory.
     """
     path = Path(path)
     suffix = path.suffix.lower()

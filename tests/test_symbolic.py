@@ -27,6 +27,11 @@ def four_bars(tmp_path: Path) -> Path:
     )
 
 
+def read(path: Path, tmp_path: Path) -> model.Score:
+    """Load a score, giving the id-annotated copy a place inside the test's own tmp_path."""
+    return load_score(path, written_path=tmp_path / "written.musicxml")
+
+
 def test_reader_numbers_notes_and_measures_and_unwraps_mxl(tmp_path: Path) -> None:
     written = tmp_path / "written.musicxml"
     score = load_score(four_bars(tmp_path), written_path=written)
@@ -44,7 +49,7 @@ def test_reader_numbers_notes_and_measures_and_unwraps_mxl(tmp_path: Path) -> No
             '<container><rootfiles><rootfile full-path="s.musicxml"/></rootfiles></container>',
         )
         archive.writestr("s.musicxml", written.read_text(encoding="utf-8"))
-    assert load_score(boxed) == score
+    assert read(boxed, tmp_path) == score
 
 
 def test_ties_merge_into_one_sounding_note(tmp_path: Path) -> None:
@@ -63,11 +68,12 @@ def test_ties_merge_into_one_sounding_note(tmp_path: Path) -> None:
 
 
 def test_grace_notes_keep_position_and_cues_are_not_sounding(tmp_path: Path) -> None:
-    grace = load_score(
+    grace = read(
         musicxml(
             tmp_path / "grace.musicxml",
             [measure(1, note("B", 3, 0, prefix="<grace/>") + note("C", 4, 16), attributes=True)],
-        )
+        ),
+        tmp_path,
     )
     first, main = grace.notes
     assert (first.pitch, first.duration_q) == (59, pytest.approx(MIN_NOTE_DURATION_Q))
@@ -75,15 +81,16 @@ def test_grace_notes_keep_position_and_cues_are_not_sounding(tmp_path: Path) -> 
     assert first.duration_q < main.duration_q
 
     cue = note("E", 4, 16, prefix="<cue/>") + "<backup><duration>16</duration></backup>"
-    cued = load_score(
-        musicxml(tmp_path / "cue.musicxml", [measure(1, cue + note("C", 4, 16), attributes=True)])
+    cued = read(
+        musicxml(tmp_path / "cue.musicxml", [measure(1, cue + note("C", 4, 16), attributes=True)]),
+        tmp_path,
     )
     assert [event.pitch for event in cued.notes] == [60], "a cue is printed, not performed"
     assert (cued.notes[0].onset_q, cued.total_q) == (0.0, 4.0)
 
 
 def test_repeat_barlines_drive_the_route_and_report_what_they_cannot_expand(tmp_path: Path) -> None:
-    ending = load_score(
+    ending = read(
         musicxml(
             tmp_path / "endings.musicxml",
             [
@@ -92,7 +99,8 @@ def test_repeat_barlines_drive_the_route_and_report_what_they_cannot_expand(tmp_
                 measure(3, note("C", 4) + ENDING_STOP + BACKWARD),
                 measure(4, note("C", 4)),
             ],
-        )
+        ),
+        tmp_path,
     )
     assert ending.repeats == (model.Repeat("repeat_span", 1, 3, 2),)
     assert ending.unconfirmed == (
@@ -104,7 +112,7 @@ def test_repeat_barlines_drive_the_route_and_report_what_they_cannot_expand(tmp_
     assert [measure_pass.measure for measure_pass in route.passes] == [1, 2, 3, 1, 2, 3, 4]
     assert route.unconfirmed == ending.unconfirmed
 
-    lone = load_score(
+    lone = read(
         musicxml(
             tmp_path / "lone.musicxml",
             [
@@ -113,7 +121,8 @@ def test_repeat_barlines_drive_the_route_and_report_what_they_cannot_expand(tmp_
                 )
                 for index in range(1, 5)
             ],
-        )
+        ),
+        tmp_path,
     )
     assert lone.repeats == (model.Repeat("repeat_span", 3, 4, 2),)
     assert lone.unconfirmed == (
@@ -144,4 +153,4 @@ def test_missing_or_unreadable_scores_are_input_errors(tmp_path: Path) -> None:
     ]
     for path in paths:
         with pytest.raises(InputError):
-            load_score(path)
+            read(path, tmp_path)
