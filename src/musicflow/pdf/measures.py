@@ -10,8 +10,8 @@ and the next system's number closes the current range; the barline counts are th
 reported in ``unconfirmed``. A scan has no text layer, so its systems are bound cumulatively from
 the barline counts, which is only honest when those counts add up to the written measure count
 exactly: each system then spans the number of measures its barlines give. When the evidence cannot
-produce the tiling, :func:`bind_measures` raises :class:`AnalysisError` asking for a ``--staffs``
-override, which pins ranges read off the page by hand.
+produce the tiling, :func:`bind_measures` raises :class:`AnalysisError` asking for a staff
+override in the input card, which pins ranges read off the page by hand.
 
 Only ``first_measure``/``last_measure`` are written; the detected barlines, staves and boxes stay
 untouched.
@@ -20,34 +20,31 @@ untouched.
 from __future__ import annotations
 
 import itertools
-import json
 import logging
-from pathlib import Path
-from typing import Any
 
 from msgspec.structs import replace
 
 from ..errors import AnalysisError, InputError
-from ..model import Score, StaffLayout, System
+from ..model import Score, StaffLayout, StaffOverride, System
 
 logger = logging.getLogger(__name__)
 
 
 def bind_measures(
-    layout: StaffLayout, score: Score, *, override: Path | None = None
+    layout: StaffLayout, score: Score, *, override: StaffOverride | None = None
 ) -> StaffLayout:
     """Fill ``first_measure``/``last_measure`` of every system.
 
-    ``override`` is an optional reviewed correction file:
-    ``{"systems": [[index, first, last], ...]}``. Listed systems take the given measure range; the
-    others keep the automatic binding. The override may repair a layout whose automatic binding
-    cannot be completed, because the tiling is checked on the final result.
+    ``override`` is an optional reviewed correction: ``systems`` lists
+    ``[index, first, last]`` ranges. Listed systems take the given range; the others keep the
+    automatic binding. The override may repair a layout whose automatic binding cannot be
+    completed, because the tiling is checked on the final result.
     """
     measures = score.measures
     if not measures:
         raise InputError("the symbolic score has no measures")
     indexes = [measure.index for measure in measures]
-    forced = _read_override(Path(override), layout, indexes) if override is not None else {}
+    forced = _forced_systems(override, layout, indexes) if override is not None else {}
     if any(system.printed_measure is not None for system in layout.systems):
         ranges, notes = _printed_ranges(layout.systems, forced, indexes[0], indexes[-1])
     else:
@@ -55,8 +52,8 @@ def bind_measures(
     _require_tiling(layout.systems, ranges, indexes)
     unconfirmed = [*layout.unconfirmed, *notes]
     if override is not None:
-        unconfirmed.append(f"{len(forced)} system binding(s) overridden from {override}")
-        logger.info("overriding %d system bindings from %s", len(forced), override)
+        unconfirmed.append(f"{len(forced)} system binding(s) overridden from the input card")
+        logger.info("overriding %d system bindings", len(forced))
     systems = [
         replace(system, first_measure=start, last_measure=end)
         for system, (start, end) in zip(layout.systems, ranges, strict=True)
@@ -138,45 +135,30 @@ def _unbindable(systems: tuple[System, ...], detail: str, written: int) -> Analy
     return AnalysisError(
         f"cannot bind the systems to the score's measures: {detail}."
         f" The barlines give {detected} measures, the score has {written};"
-        " supply a --staffs override file to bind the systems by hand."
+        " supply a staff override in the input card to bind the systems by hand."
     )
 
 
-def _read_override(
-    path: Path, layout: StaffLayout, indexes: list[int]
+def _forced_systems(
+    override: StaffOverride, layout: StaffLayout, indexes: list[int]
 ) -> dict[int, tuple[int, int]]:
-    if not path.is_file():
-        raise InputError(f"measure override file not found: {path}")
-    try:
-        payload: Any = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise InputError(f"cannot read measure override {path}: {error}") from error
-    if not isinstance(payload, dict) or "systems" not in payload:
-        raise InputError(f"{path}: expected an object with a 'systems' list")
-    entries = payload["systems"]
-    if not isinstance(entries, list):
-        raise InputError(f"{path}: 'systems' must be a list")
     known = {system.index for system in layout.systems}
     first_measure, last_measure = indexes[0], indexes[-1]
     forced: dict[int, tuple[int, int]] = {}
-    for entry in entries:
-        if not isinstance(entry, (list, tuple)) or len(entry) != 3:
-            raise InputError(
-                f"{path}: each entry must be [system_index, first_measure, last_measure]"
-            )
-        values = [_as_int(path, value) for value in entry]
-        index, first, last = values
+    for index, first, last in override.systems:
         if index not in known:
-            raise InputError(f"{path}: system {index} does not exist in this layout")
+            raise InputError(f"staff override: system {index} does not exist in this layout")
         if index in forced:
-            raise InputError(f"{path}: system {index} is listed more than once")
+            raise InputError(f"staff override: system {index} is listed more than once")
         if not first_measure <= first <= last <= last_measure:
             raise InputError(
-                f"{path}: system {index} range {first}..{last} is outside"
+                f"staff override: system {index} range {first}..{last} is outside"
                 f" the score's measures {first_measure}..{last_measure}"
             )
         if first not in indexes or last not in indexes:
-            raise InputError(f"{path}: system {index} range {first}..{last} is not a measure range")
+            raise InputError(
+                f"staff override: system {index} range {first}..{last} is not a measure range"
+            )
         forced[index] = (first, last)
     ordered = sorted(forced.items())
     for (left_index, (_, left_last)), (right_index, (right_first, _)) in itertools.pairwise(
@@ -184,12 +166,7 @@ def _read_override(
     ):
         if right_first <= left_last:
             raise InputError(
-                f"{path}: system {left_index} and system {right_index} overlap or are not ascending"
+                f"staff override: system {left_index} and system {right_index} overlap or are not"
+                " ascending"
             )
     return forced
-
-
-def _as_int(path: Path, value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise InputError(f"{path}: measure override values must be integers, got {value!r}")
-    return int(value)

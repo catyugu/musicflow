@@ -10,10 +10,10 @@ import numpy as np
 from msgspec.structs import replace
 
 from musicflow.errors import AnalysisError, InputError
-from musicflow.model import Alignment, AlignmentEvidence, Anchor, Route, Score
+from musicflow.model import Alignment, AlignmentEvidence, Anchor, AnchorOverride, Route, Score
 
 from . import stages
-from .constraints import Constraint, merge_anchors, read_constraints, validate_bounds
+from .constraints import merge_anchors, validate_bounds, validate_constraints
 from .dtw import TimeMap
 from .features import AudioFeatures, build_attacks, read_audio
 from .snap import Snapped, snap_attacks
@@ -36,14 +36,14 @@ def align(
     route: Route,
     audio: Path,
     *,
-    constraints: Path | None = None,
+    constraints: AnchorOverride | None = None,
 ) -> tuple[Alignment, AlignmentEvidence]:
     """Return the time map and quantitative alignment evidence."""
     started = time.monotonic()
     _validate_route(score, route)
-    manual: tuple[Constraint, ...] = ()
+    manual: tuple[tuple[float, float], ...] = ()
     if constraints is not None:
-        manual = read_constraints(Path(constraints))
+        manual = validate_constraints(constraints)
     audio_path = Path(audio)
     if not audio_path.is_file():
         raise InputError(f"recording not found: {audio_path}")
@@ -102,7 +102,7 @@ def align(
 
 
 def _chain_fixed_points(
-    route: Route, audio_duration: float, manual: tuple[Constraint, ...]
+    route: Route, audio_duration: float, manual: tuple[tuple[float, float], ...]
 ) -> tuple[tuple[float, float], ...]:
     """Recording boundaries plus reviewed anchors: the points the timing chain must pass through.
 
@@ -110,8 +110,8 @@ def _chain_fixed_points(
     the chroma path, whose ends are the least constrained part of the whole alignment.
     """
     points: dict[float, float] = {0.0: 0.0, route.total_q: audio_duration}
-    for item in manual:
-        points[item.q] = item.seconds
+    for q, seconds in manual:
+        points[q] = seconds
     return tuple(sorted(points.items()))
 
 

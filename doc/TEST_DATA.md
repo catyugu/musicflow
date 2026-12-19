@@ -1,10 +1,11 @@
 # 测试数据
 
-`test_cases/` 存放测试输入。每个案例目录对应一首曲子，包含以下五类文件。
+`test_cases/` 存放测试输入。每个案例目录对应一首曲子，包含以下六类文件。
 
 ```text
 test_cases/
   caseN/
+    card.yaml        输入卡片：文件、校正和视频参数
     caseN.mp3        录音
     caseN.pdf        原始谱面
     caseN.mid        MIDI

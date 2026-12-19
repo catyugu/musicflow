@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import numpy as np
@@ -12,12 +11,7 @@ from support import written
 
 from musicflow import model
 from musicflow.align import align
-from musicflow.align.constraints import (
-    Constraint,
-    merge_anchors,
-    read_constraints,
-    validate_bounds,
-)
+from musicflow.align.constraints import merge_anchors, validate_bounds, validate_constraints
 from musicflow.align.dtw import DtwWeights, TimeMap, align_path
 from musicflow.align.features import (
     ATTACK_DECAY,
@@ -125,40 +119,27 @@ def test_snap_attacks_picks_each_performed_peak() -> None:
     assert result.residual == pytest.approx([0.0] * 5, abs=0.005)
 
 
-def test_reviewed_anchors_are_validated_and_kept_exactly(tmp_path: Path) -> None:
-    bad = {
-        "backwards.json": {"anchors": [[10.0, 5.0], [40.0, 4.0]]},
-        "same_q.json": {"anchors": [[10.0, 5.0], [10.0, 6.0]]},
-        "empty.json": {"anchors": []},
-        "shape.json": {"anchors": [[1.0, 2.0, 3.0]]},
-        "text.json": {"anchors": [["a", 1.0]]},
-    }
-    for name, payload in bad.items():
-        (tmp_path / name).write_text(json.dumps(payload), encoding="utf-8")
+def test_reviewed_anchors_are_validated_and_kept_exactly() -> None:
+    bad = (
+        model.AnchorOverride(anchors=((10.0, 5.0), (40.0, 4.0))),
+        model.AnchorOverride(anchors=((10.0, 5.0), (10.0, 6.0))),
+        model.AnchorOverride(anchors=()),
+        model.AnchorOverride(anchors=((float("nan"), 1.0),)),
+    )
+    for override in bad:
         with pytest.raises(InputError):
-            read_constraints(tmp_path / name)
-    (tmp_path / "broken.json").write_text("{not json", encoding="utf-8")
-    with pytest.raises(InputError, match="not valid JSON"):
-        read_constraints(tmp_path / "broken.json")
-    with pytest.raises(InputError, match="not found"):
-        read_constraints(tmp_path / "absent.json")
-
-    good = tmp_path / "good.json"
-    good.write_text(json.dumps({"anchors": [[1, 2], {"q": 3, "seconds": 4}]}), encoding="utf-8")
-    assert [(item.q, item.seconds) for item in read_constraints(good)] == [(1.0, 2.0), (3.0, 4.0)]
+            validate_constraints(override)
     with pytest.raises(InputError, match="outside the performance route"):
-        validate_bounds((Constraint(100000.0, 6.0),), total_q=4.0, audio_duration=10.0)
+        validate_bounds(((100000.0, 6.0),), total_q=4.0, audio_duration=10.0)
     with pytest.raises(InputError, match="outside the recording"):
-        validate_bounds((Constraint(2.0, 600.0),), total_q=4.0, audio_duration=10.0)
+        validate_bounds(((2.0, 600.0),), total_q=4.0, audio_duration=10.0)
 
     automated = [
         model.Anchor(0.5, 0.5, "onset"),
         model.Anchor(2.0, 2.0, "onset"),
         model.Anchor(3.5, 3.5, "onset"),
     ]
-    merged, stats = merge_anchors(
-        automated, (Constraint(2.0, 5.0),), total_q=4.0, audio_duration=6.0
-    )
+    merged, stats = merge_anchors(automated, ((2.0, 5.0),), total_q=4.0, audio_duration=6.0)
     manual = [
         (anchor.q, anchor.seconds, anchor.confidence)
         for anchor in merged

@@ -15,13 +15,11 @@ import partitura
 import pytest
 from scipy.signal import correlate
 
-from musicflow import pipeline, workdir
+from musicflow import card, pipeline, workdir
 from musicflow.audio import decode
-from musicflow.model import VideoSpec
 from musicflow.render.canvas import rgb
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = VideoSpec()
 
 # System counts and SHA-256 of (page, first measure, last measure, barline count) at fa38ba2.
 LAYOUTS = {
@@ -35,16 +33,18 @@ LAYOUTS = {
 @pytest.fixture(scope="module", params=LAYOUTS, ids=LAYOUTS)
 def case(request):
     name = request.param
-    inputs = pipeline.discover_case(ROOT / "test_cases" / name)
+    work = card.read_card(ROOT / "test_cases" / name / card.CARD_NAME)
     root = ROOT / "build" / "acceptance"
     root.mkdir(parents=True, exist_ok=True)
     output = Path(mkdtemp(prefix=f"{name}-", dir=root))
-    analysis = pipeline.analyze(inputs, workdir.Workspace(output), spec=SPEC, with_flow=True)
-    return name, inputs, output, analysis
+    analysis = pipeline.analyze(
+        work.inputs, workdir.Workspace(output), spec=work.spec, with_flow=True
+    )
+    return name, work.inputs, output, analysis, work.spec
 
 
 def test_analysis(case):
-    name, inputs, output, analysis = case
+    name, inputs, output, analysis, _spec = case
     report = workdir.read_json(output / pipeline.REPORT_NAME)
     assert report["checks"] and all(check["ok"] for check in report["checks"]), report["checks"]
     assert analysis.layout and analysis.flow
@@ -91,9 +91,9 @@ def _assert_midi_accuracy(name, analysis, midi):
 
 @pytest.mark.parametrize("mode", ("switch", "flow"))
 def test_video(case, mode):
-    name, inputs, output, analysis = case
+    name, inputs, output, analysis, spec = case
     video = pipeline.render(
-        inputs, mode=mode, spec=SPEC, out=output / f"{mode}.mp4", analysis=analysis
+        inputs, mode=mode, spec=spec, out=output / f"{mode}.mp4", analysis=analysis
     )
     metadata = subprocess.check_output(
         ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(video)]
@@ -101,14 +101,14 @@ def test_video(case, mode):
     picture, sound = json.loads(metadata)["streams"]
     duration = analysis.alignment.audio_duration
     assert (picture["codec_type"], sound["codec_type"]) == ("video", "audio")
-    assert (picture["width"], picture["height"]) == (SPEC.width, SPEC.height)
-    assert Fraction(picture["avg_frame_rate"]) == SPEC.fps
-    assert int(picture["nb_frames"]) == round(duration * SPEC.fps)
+    assert (picture["width"], picture["height"]) == (spec.width, spec.height)
+    assert Fraction(picture["avg_frame_rate"]) == spec.fps
+    assert int(picture["nb_frames"]) == round(duration * spec.fps)
     assert abs(float(picture["duration"]) - duration) <= 0.1
     assert abs(float(sound["duration"]) - duration) <= 0.1
     _assert_audio_matches(video, inputs.audio)
 
-    paper = rgb(SPEC.background).astype(np.int16)
+    paper = rgb(spec.background).astype(np.int16)
     for fraction in (0.08, 0.25, 0.42, 0.58, 0.75, 0.92):
         data = subprocess.check_output(
             [
@@ -130,12 +130,12 @@ def test_video(case, mode):
                 "pipe:1",
             ]
         )
-        frame = np.frombuffer(data, dtype=np.uint8).reshape(SPEC.height, SPEC.width, 3)
+        frame = np.frombuffer(data, dtype=np.uint8).reshape(spec.height, spec.width, 3)
         ink = (np.abs(frame.astype(np.int16) - paper).sum(axis=2) > 40).mean()
         assert ink > 0.005, (name, mode, fraction, ink)
         if mode == "flow":
             blue = frame[:, :, 2].astype(np.int16) - frame[:, :, 0]
-            column = round(SPEC.line_x)
+            column = round(spec.line_x)
             assert blue[:, column - 2 : column + 3].mean() - np.median(blue) > 8
 
 

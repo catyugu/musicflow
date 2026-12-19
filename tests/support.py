@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import yaml
+
 from musicflow import model
 
 SPEC = model.VideoSpec(width=480, height=270, fps=10)
@@ -108,4 +110,19 @@ def musicxml(path: Path, measures: list[str]) -> Path:
         f'<part id="P1">{"".join(measures)}</part></score-partwise>',
         encoding="utf-8",
     )
+    return path
+
+
+def card_file(directory: Path, inputs, **fields) -> Path:
+    """Write a YAML input card whose files are the names of ``inputs`` or explicit overrides."""
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "pdf": str(inputs.pdf),
+        "audio": str(inputs.audio),
+        "symbolic": str(inputs.symbolic),
+        "video": {"width": 480, "height": 270, "fps": 10},
+    }
+    payload.update(fields)
+    path = directory / "card.yaml"
+    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
     return path

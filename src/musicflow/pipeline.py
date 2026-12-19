@@ -12,16 +12,29 @@ from typing import Any, Literal
 
 import msgspec
 
-from . import scorexml, workdir
+from . import align, flow, pdf, scorexml, symbolic, workdir
+from . import render as renderer
 from .errors import InputError, UnsupportedInputError
-from .model import Alignment, AlignmentEvidence, FlowLayout, Route, Score, StaffLayout, VideoSpec
+from .model import (
+    Alignment,
+    AlignmentEvidence,
+    AnchorOverride,
+    FlowLayout,
+    Route,
+    RouteOverride,
+    Score,
+    StaffLayout,
+    StaffOverride,
+    VideoSpec,
+)
+from .pdf.detect import MIN_MATCHING_SHARE
 
 logger = logging.getLogger(__name__)
 
 Mode = Literal["switch", "flow"]
 # Bump when a stage's behaviour changes: every cache key includes it, so stale artifacts from an
 # older algorithm can never be mistaken for current output.
-PIPELINE_VERSION = 15
+PIPELINE_VERSION = 17
 REPORT_NAME = "report.json"
 AUDIO_SUFFIXES = (".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma")
 
@@ -33,9 +46,9 @@ class Inputs:
     pdf: Path
     audio: Path
     symbolic: Path
-    route_override: Path | None = None
-    anchors: Path | None = None
-    staff_override: Path | None = None
+    route: RouteOverride | None = None
+    anchors: AnchorOverride | None = None
+    staffs: StaffOverride | None = None
 
     def validate(self) -> None:
         for label, path in (("PDF score", self.pdf), ("recording", self.audio)):
@@ -51,13 +64,6 @@ class Inputs:
             raise UnsupportedInputError(
                 f"symbolic score must be MusicXML or MXL, got {self.symbolic.suffix}"
             )
-        for label, path in (
-            ("route override", self.route_override),
-            ("anchors", self.anchors),
-            ("staff override", self.staff_override),
-        ):
-            if path is not None and not path.is_file():
-                raise InputError(f"{label} file not found: {path}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,15 +90,9 @@ def _tool_versions(*names: str) -> dict[str, str]:
 
 
 def _input_records(inputs: Inputs) -> dict[str, dict[str, Any]]:
-    """Path, size and content hash of every file a run reads, by the name the report uses."""
+    """Path, size and content hash of every input a run reads, by report name."""
     files = {"pdf": inputs.pdf, "audio": inputs.audio, "symbolic": inputs.symbolic}
-    optional = (
-        ("route_override", inputs.route_override),
-        ("anchors", inputs.anchors),
-        ("staff_override", inputs.staff_override),
-    )
-    files |= {name: path for name, path in optional if path is not None}
-    return {
+    records = {
         name: {
             "path": str(path.resolve()),
             "bytes": path.stat().st_size,
@@ -100,6 +100,14 @@ def _input_records(inputs: Inputs) -> dict[str, dict[str, Any]]:
         }
         for name, path in files.items()
     }
+    for name, value in (
+        ("route", inputs.route),
+        ("anchors", inputs.anchors),
+        ("staffs", inputs.staffs),
+    ):
+        if value is not None:
+            records[name] = {"sha256": workdir.key(value)}
+    return records
 
 
 def analyze(
@@ -112,8 +120,6 @@ def analyze(
     debug_images: bool = False,
 ) -> Analysis:
     """Prepare shared timing and the layouts requested by the caller."""
-    from . import align, symbolic
-
     inputs.validate()
     started = time.monotonic()
     timings: dict[str, float] = {}
@@ -130,13 +136,11 @@ def analyze(
         present=lambda _: written.is_file(),
     )
     timings["symbolic"] = round(time.monotonic() - stage, 3)
-    route = symbolic.build_route(score, override=inputs.route_override)
+    route = symbolic.build_route(score, override=inputs.route)
 
     layout = None
     debug_dir = None
     if with_pdf:
-        from . import pdf
-
         stage = time.monotonic()
         pdf_key = workdir.key(
             digests["pdf"],
@@ -154,7 +158,7 @@ def analyze(
             ),
             present=lambda _: not debug_images or (pdf_step.path / "debug").is_dir(),
         )
-        layout = pdf.bind_measures(detected, score, override=inputs.staff_override)
+        layout = pdf.bind_measures(detected, score, override=inputs.staffs)
         debug_dir = pdf_step.path / "debug" if debug_images else None
         timings["pdf"] = round(time.monotonic() - stage, 3)
 
@@ -162,7 +166,7 @@ def analyze(
     align_key = workdir.key(
         digests["audio"],
         digests.get("anchors"),
-        digests.get("route_override"),
+        digests.get("route"),
         symbolic_key,
         _tool_versions("librosa", "numpy"),
     )
@@ -175,11 +179,8 @@ def analyze(
 
     flow_layout = tiles_dir = None
     if with_flow:
-        from . import flow
-        from .render.flow import CONTENT_HEIGHT_RATIO
-
         stage = time.monotonic()
-        height = round(spec.height * CONTENT_HEIGHT_RATIO)
+        height = round(spec.height * spec.content_height_ratio)
         flow_key = workdir.key(
             symbolic_key, height, spec.background, _tool_versions("verovio", "resvg-py")
         )
@@ -283,8 +284,6 @@ def render(
     analysis: Analysis,
 ) -> Path:
     """Render one video from completed analysis."""
-    from . import render as renderer
-
     if mode == "switch":
         assert analysis.layout is not None, "switch rendering needs the PDF staff layout"
     else:
@@ -319,30 +318,14 @@ def render(
     return produced
 
 
-def discover_case(directory: Path) -> Inputs:
-    """Choose the first file by name for each required input."""
-    files = sorted(path for path in directory.iterdir() if path.is_file())
-
-    def first(suffixes: tuple[str, ...], label: str) -> Path:
-        for path in files:
-            if path.suffix.lower() in suffixes:
-                return path
-        raise InputError(f"{directory.name}: no {label} found")
-
-    return Inputs(
-        first((".pdf",), "PDF score"),
-        first(AUDIO_SUFFIXES, "recording"),
-        first(scorexml.MUSICXML_SUFFIXES, "MusicXML or MXL score"),
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class BatchTask:
-    """One case of a batch, picklable so a batch can run in worker processes."""
+    """One case of a batch."""
 
     case: str
     inputs: Inputs
     out_dir: Path
+    workdir: Path
     spec: VideoSpec
     preview: float | None
     modes: tuple[Mode, ...]
@@ -354,7 +337,7 @@ def run_case_task(task: BatchTask) -> list[dict[str, Any]]:
     try:
         analysis = analyze(
             task.inputs,
-            workdir.Workspace(task.out_dir / task.case),
+            workdir.Workspace(task.workdir),
             spec=task.spec,
             with_pdf="switch" in task.modes,
             with_flow="flow" in task.modes,
@@ -393,47 +376,14 @@ def run_case_task(task: BatchTask) -> list[dict[str, Any]]:
     return records
 
 
-def batch(
-    corpus: Path,
-    out_dir: Path,
-    *,
-    modes: Iterable[Mode],
-    spec: VideoSpec,
-    preview: float | None,
-    jobs: int,
-) -> list[dict[str, Any]]:
-    """Render every case in ``corpus`` for every requested mode; return one record per mode."""
-    if not corpus.is_dir():
-        raise InputError(f"corpus directory not found: {corpus}")
-    cases = sorted(p for p in corpus.iterdir() if p.is_dir())
-    if not cases:
-        raise InputError(f"no case directories in {corpus}")
-    requested = tuple(modes)
-    tasks: list[BatchTask] = []
-    skipped: list[dict[str, Any]] = []
-    for case in cases:
-        try:
-            inputs = discover_case(case)
-        except InputError as error:
-            skipped.append({"case": case.name, "mode": "-", "ok": False, "error": str(error)})
-            continue
-        tasks.append(BatchTask(case.name, inputs, out_dir, spec, preview, requested))
-
-    if jobs <= 1:
-        per_case = [run_case_task(task) for task in tasks]
-    else:
-        from concurrent.futures import ProcessPoolExecutor
-
-        with ProcessPoolExecutor(max_workers=jobs) as pool:
-            per_case = list(pool.map(run_case_task, tasks))
-    return skipped + [record for records in per_case for record in records]
+def batch(tasks: Iterable[BatchTask]) -> list[dict[str, Any]]:
+    """Run every prepared case, returning one record per requested mode."""
+    return [record for task in tasks for record in run_case_task(task)]
 
 
 def checks(analysis: Analysis) -> list[dict[str, Any]]:
     found: list[tuple[str, bool, str]] = []
     if analysis.layout is not None:
-        from .pdf.detect import MIN_MATCHING_SHARE
-
         systems = analysis.layout.systems
         expected_staves = analysis.score.staff_count
         # A system may omit staves that stay silent.

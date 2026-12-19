@@ -13,13 +13,23 @@ from pathlib import Path
 
 import pytest
 from msgspec.structs import replace as replace_struct
-from support import SPEC, flow_of, layout_of, measure, musicxml, note, time_map, written
+from support import (
+    SPEC,
+    card_file,
+    flow_of,
+    layout_of,
+    measure,
+    musicxml,
+    note,
+    time_map,
+    written,
+)
 
 from musicflow import cli, model, pipeline, workdir
 from musicflow.errors import (
     EXIT_INPUT,
+    EXIT_OK,
     EXIT_UNSUPPORTED,
-    EXIT_USAGE,
     InputError,
     UnsupportedInputError,
 )
@@ -65,7 +75,7 @@ def fake_stages(monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
         return time_map(total_q=route.total_q, seconds=duration), EVIDENCE
 
     def build(score, written_musicxml, *, work_dir, target_content_height, paper):
-        builds.append(1)
+        builds.append(target_content_height)
         (work_dir / "tiles").mkdir(parents=True, exist_ok=True)
         (work_dir / "tiles/t0.png").write_bytes(b"png")
         return flow_of(score)
@@ -98,7 +108,6 @@ def test_inputs_validate(tmp_path: Path) -> None:
         ("pdf", tmp_path / "absent.pdf", "PDF score not found"),
         ("audio", tmp_path / "absent.mp3", "recording not found"),
         ("symbolic", tmp_path / "absent.musicxml", "symbolic score not found"),
-        ("route_override", tmp_path / "absent.json", "route override file not found"),
     ):
         with pytest.raises(InputError, match=message):
             replace(inputs, **{field: path}).validate()
@@ -147,6 +156,7 @@ def test_analyze_writes_one_report_with_checks(
     workspace = workdir.Workspace(tmp_path / "work")
 
     analysis = pipeline.analyze(inputs, workspace, spec=SPEC, with_pdf=True, with_flow=True)
+    assert stages["builds"] == [round(SPEC.height * SPEC.content_height_ratio)]
     report = workdir.read_json(workspace.root / pipeline.REPORT_NAME)
     assert report["alignment"]["coverage"] == 1.0
     assert report["debug_images"] is None
@@ -184,10 +194,9 @@ def test_analyze_reuses_cached_steps_and_rekeys_on_the_route(
     pipeline.analyze(inputs, workspace, spec=SPEC, with_pdf=False)
     assert len(routes) == 1, "the second run re-aligned an unchanged score"
 
-    for name, spans in (("forward", [[1, 4]]), ("backward", [[4, 4], [1, 1]])):
-        path = tmp_path / f"{name}.json"
-        path.write_text(json.dumps({"spans": spans}), encoding="utf-8")
-        pipeline.analyze(replace(inputs, route_override=path), workspace, spec=SPEC, with_pdf=False)
+    for spans in (((1, 4),), ((4, 4), (1, 1))):
+        route = model.RouteOverride(spans=spans)
+        pipeline.analyze(replace(inputs, route=route), workspace, spec=SPEC, with_pdf=False)
     assert len(routes) == 3, "a different performance route served the first route's alignment"
     assert [route.source for route in routes[1:]] == ["override", "override"]
     assert routes[1] != routes[2]
@@ -246,6 +255,7 @@ def test_run_case_task_analyses_once_and_records_every_mode(
         case="case1",
         inputs=case_inputs(tmp_path / "case"),
         out_dir=tmp_path / "out",
+        workdir=tmp_path / "work",
         spec=SPEC,
         preview=2.0,
         modes=("switch", "flow"),
@@ -267,69 +277,118 @@ def test_run_case_task_analyses_once_and_records_every_mode(
     assert all(not record["ok"] and "corrupt" in record["error"] for record in failed)
 
 
-def test_batch_requires_musicxml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    with pytest.raises(InputError):
-        pipeline.batch(
-            tmp_path / "nope", tmp_path / "out", modes=["switch"], spec=SPEC, preview=1.0, jobs=1
-        )
-
-    corpus = tmp_path / "corpus"
-    for name in ("alpha", "beta"):
-        directory = corpus / name
-        directory.mkdir(parents=True)
-        (directory / f"{name}.pdf").write_bytes(b"%PDF")
-        (directory / f"{name}.mp3").write_bytes(b"audio")
-        (directory / f"{name}.mid").write_bytes(b"MThd")
-    alpha = corpus / "alpha"
-    musicxml(alpha / "alpha.musicxml", [measure(1, note("C", 4), attributes=True)])
-    assert pipeline.discover_case(alpha).symbolic == alpha / "alpha.musicxml"
-    monkeypatch.setattr(pipeline, "analyze", lambda inputs, workspace, **kw: hand_analysis())
+def test_batch_runs_prepared_tasks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    assert pipeline.batch([]) == []
 
     def fake_render(inputs, *, mode, out, spec, preview=None, analysis=None):
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(b"mp4")
         return out
 
+    monkeypatch.setattr(pipeline, "analyze", lambda inputs, workspace, **kw: hand_analysis())
     monkeypatch.setattr(pipeline, "render", fake_render)
-    records = pipeline.batch(
-        corpus, tmp_path / "out", modes=["switch", "flow"], spec=SPEC, preview=1.0, jobs=1
+    task = pipeline.BatchTask(
+        case="alpha",
+        inputs=case_inputs(tmp_path / "case"),
+        out_dir=tmp_path / "out",
+        workdir=tmp_path / "work",
+        spec=SPEC,
+        preview=1.0,
+        modes=("switch", "flow"),
     )
-    failure, *rendered = records
-    assert failure["case"] == "beta" and "MusicXML" in failure["error"]
-    assert [(r["case"], r["mode"], r["ok"]) for r in rendered] == [
+    records = pipeline.batch([task])
+    assert [(r["case"], r["mode"], r["ok"]) for r in records] == [
         ("alpha", "switch", True),
         ("alpha", "flow", True),
     ]
 
 
-def test_cli_exit_codes_for_expected_failures(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_card_failures(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     inputs = case_inputs(tmp_path / "case")
 
-    def command(symbolic: Path, *extra: str) -> list[str]:
-        return [
-            "analyze",
-            "--pdf",
-            str(inputs.pdf),
-            "--audio",
-            str(inputs.audio),
-            "--symbolic",
-            str(symbolic),
-            "--workdir",
-            str(tmp_path / "work"),
-            *extra,
-        ]
-
-    missing = command(inputs.symbolic)
-    missing[2] = str(tmp_path / "absent.pdf")
-    assert cli.main(missing) == EXIT_INPUT
+    missing_pdf = card_file(tmp_path / "missing", inputs, pdf="absent.pdf")
+    assert cli.main(["analyze", str(missing_pdf)]) == EXIT_INPUT
     assert "PDF score not found" in capsys.readouterr().err
-
-    assert cli.main(command(inputs.symbolic, "--size", "1000x1001")) == EXIT_USAGE
-    assert "even numbers" in capsys.readouterr().err
 
     midi = tmp_path / "take.mid"
     midi.write_bytes(b"MThd")
-    assert cli.main(command(midi, "--with-flow")) == EXIT_UNSUPPORTED
+    unsupported = card_file(tmp_path / "midi", inputs, symbolic=str(midi))
+    assert cli.main(["analyze", str(unsupported)]) == EXIT_UNSUPPORTED
     assert "MusicXML" in capsys.readouterr().err
+
+    invalid = card_file(tmp_path / "invalid", inputs, video={"content_height_ratio": 2.0})
+    assert cli.main(["analyze", str(invalid)]) == EXIT_INPUT
+    assert "content_height_ratio" in capsys.readouterr().err
+
+
+def test_cli_analyze_uses_card_video_and_modes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    inputs = case_inputs(tmp_path / "case")
+    workdir = tmp_path / "work"
+    card_path = card_file(
+        tmp_path / "case",
+        inputs,
+        modes=["switch"],
+        workdir=str(workdir),
+        video={"width": 480, "height": 270, "fps": 10, "content_height_ratio": 0.7},
+    )
+    stages = fake_stages(monkeypatch)
+    assert cli.main(["analyze", str(card_path)]) == EXIT_OK
+    report = json.loads((workdir / pipeline.REPORT_NAME).read_text(encoding="utf-8"))
+    assert report["spec"]["width"] == 480
+    assert report["spec"]["content_height_ratio"] == 0.7
+    assert report["layout"] is not None and report["flow"] is None
+    assert stages["builds"] == []
+    assert "report" in capsys.readouterr().out
+
+
+def test_cli_render_uses_card_modes_preview_and_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    out_dir = tmp_path / "out"
+    card_path = card_file(
+        tmp_path / "case",
+        case_inputs(tmp_path / "case"),
+        modes=["flow"],
+        preview=3.0,
+        out_dir=str(out_dir),
+        workdir=str(tmp_path / "work"),
+    )
+    calls: list[tuple[str, Path, float | None]] = []
+
+    def fake_render(inputs, *, mode, out, spec, preview=None, analysis=None):
+        calls.append((mode, out, preview))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"mp4")
+        return out
+
+    monkeypatch.setattr(pipeline, "analyze", lambda inputs, workspace, **kw: hand_analysis())
+    monkeypatch.setattr(pipeline, "render", fake_render)
+    assert cli.main(["render", str(card_path)]) == EXIT_OK
+    assert calls == [("flow", out_dir / "score.flow.mp4", 3.0)]
+
+
+def test_cli_batch_reads_card_directories(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    corpus, out_dir = tmp_path / "corpus", tmp_path / "out"
+    for name in ("alpha", "beta"):
+        card_file(
+            corpus / name,
+            case_inputs(corpus / name),
+            modes=["switch"],
+            out_dir=str(out_dir),
+            workdir=str(tmp_path / "work" / name),
+        )
+
+    def fake_render(inputs, *, mode, out, spec, preview=None, analysis=None):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"mp4")
+        return out
+
+    monkeypatch.setattr(pipeline, "analyze", lambda inputs, workspace, **kw: hand_analysis())
+    monkeypatch.setattr(pipeline, "render", fake_render)
+    assert cli.main(["batch", str(corpus)]) == EXIT_OK
+    assert sorted(path.name for path in out_dir.iterdir()) == [
+        "alpha.switch.mp4",
+        "beta.switch.mp4",
+    ]

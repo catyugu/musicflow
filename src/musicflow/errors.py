@@ -17,12 +17,6 @@ class MusicFlowError(Exception):
     exit_code: int = EXIT_INPUT
 
 
-class UsageError(MusicFlowError):
-    """The command line itself is wrong: unknown mode, conflicting flags, missing argument."""
-
-    exit_code = EXIT_USAGE
-
-
 class InputError(MusicFlowError):
     """An input file is missing, unreadable, corrupt or internally inconsistent."""
 

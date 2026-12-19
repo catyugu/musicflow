@@ -1,9 +1,6 @@
-"""Performance-route expansion and the manual override files."""
+"""Performance-route expansion and the manual route override."""
 
 from __future__ import annotations
-
-import json
-from pathlib import Path
 
 import pytest
 from msgspec.structs import replace
@@ -79,14 +76,12 @@ def test_overlapping_repeat_spans_are_refused() -> None:
         build_route(score)
     message = str(raised.value)
     assert "spans [1, 4] and [2, 3] overlap" in message
-    assert "--route" in message
+    assert "input card" in message
 
 
-def test_override_route_follows_the_file(tmp_path: Path) -> None:
+def test_override_route_follows_the_card() -> None:
     score = written(measures=4)
-    path = tmp_path / "route.json"
-    path.write_text(json.dumps({"spans": [[1, 2], [1, 2], [3, 4]]}), encoding="utf-8")
-    route = build_route(score, override=path)
+    route = build_route(score, override=model.RouteOverride(spans=((1, 2), (1, 2), (3, 4))))
     assert route.source == "override"
     assert [measure_pass.measure for measure_pass in route.passes] == [1, 2, 1, 2, 3, 4]
     assert [measure_pass.pass_index for measure_pass in route.passes] == [1, 1, 2, 2, 1, 1]
@@ -95,25 +90,8 @@ def test_override_route_follows_the_file(tmp_path: Path) -> None:
     assert len(route.notes) == 6
 
 
-def test_override_rejects_malformed_files(tmp_path: Path) -> None:
+def test_override_rejects_invalid_spans() -> None:
     score = written(measures=4)
-    path = tmp_path / "route.json"
-    payloads = [
-        "not json at all",
-        "[]",
-        "{}",
-        '{"spans": []}',
-        '{"spans": [[1]]}',
-        '{"spans": [[1, "2"]]}',
-        '{"spans": [[1, true]]}',
-        '{"spans": [[1.0, 2.0]]}',
-        '{"spans": [[0, 2]]}',
-        '{"spans": [[5, 3]]}',
-        '{"spans": [[1, 100000]]}',
-    ]
-    for payload in payloads:
-        path.write_text(payload, encoding="utf-8")
+    for spans in ((), ((0, 2),), ((5, 3),), ((1, 100000),)):
         with pytest.raises(InputError):
-            build_route(score, override=path)
-    with pytest.raises(InputError):
-        build_route(score, override=tmp_path / "absent.json")
+            build_route(score, override=model.RouteOverride(spans=spans))

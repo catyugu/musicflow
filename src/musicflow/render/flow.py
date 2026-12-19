@@ -16,8 +16,6 @@ from .tiles import StripTiles
 
 logger = logging.getLogger(__name__)
 
-CONTENT_HEIGHT_RATIO = 0.86
-
 
 def plan_camera(*, route: Route, flow: FlowLayout, alignment: Alignment) -> CameraTrack:
     """Camera anchors from the sounding notes: one ``(time, x)`` pair per note position."""

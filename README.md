@@ -2,10 +2,11 @@
 
 将同一首曲子的 PDF 乐谱、MusicXML/MXL 乐谱和演奏录音合成为谱面与录音同步的 MP4 视频。
 
-- `switch` 从原始 PDF 裁切谱行，按演奏顺序切换显示。
+- `switch` 从原始 PDF 裁切谱行，按演奏顺序切换显示；所有谱行按同一比例缩放。
 - `flow` 用 Verovio 生成连续谱面，让谱面滚动经过固定的阅读线。
 
-两种模式共用同一条演奏路线，并以原录音为时间基准。
+两种模式共用同一条演奏路线，并以原录音为时间基准。输入、校正和视频参数都写在
+YAML 输入卡片里，命令行只接收卡片路径。
 
 ## 安装与运行
 
@@ -16,30 +17,55 @@ Verovio 和 resvg 随 Python 依赖一并安装，视频编码在 CPU 上完成�
 
 ```powershell
 uv sync
-$score = @("--pdf", "test_cases/case1/case1.pdf", "--audio", "test_cases/case1/case1.mp3", "--symbolic", "test_cases/case1/case1.mxl")
-
-uv run musicflow analyze @score --with-flow --json
-uv run musicflow render @score --mode switch --out build/case1.switch.mp4
-uv run musicflow render @score --mode flow --preview 10 --out build/case1.preview.mp4
-uv run musicflow batch test_cases --out build/corpus
+uv run musicflow analyze test_cases/case1/card.yaml
+uv run musicflow render test_cases/case1/card.yaml
+uv run musicflow batch test_cases
 ```
 
-视频默认分辨率为 `1920x1080`，帧率为每秒 `30` 帧，阅读线位于距画面左缘 `0.35` 倍画面宽度处。
-可分别用 `--size`、`--fps` 和 `--line-x` 调整。`batch` 对每个案例只做一次分析，供 `--modes` 选定的
-渲染模式共用。`--jobs` 设置同时处理的案例数上限。
+`render` 按卡片里的 `modes` 输出 `<out_dir>/<PDF 文件名>.<mode>.mp4`，`analyze` 只做分析并写出
+`report.json`。`batch` 读取每个案例目录下的 `card.yaml`，按各自的卡片输出。
+`test_cases/case1` 到 `case4` 都带有卡片；`card.yaml` 可以复制到新的输入目录后直接修改。
 
-## 人工校正与输出
+## 输入卡片
 
-| 参数 | JSON 文件格式与用途 |
-| --- | --- |
-| `--route` | `{"spans": [[first_measure, last_measure], ...]}` 按演奏顺序列出小节范围。 |
-| `--staffs` | `{"systems": [[system_index, first_measure, last_measure], ...]}` 指定 PDF 谱行对应的小节范围。 |
-| `--anchors` | `{"anchors": [[q, seconds], ...]}` 指定演奏谱位对应的录音时间。谱位以四分音符为单位，录音时间以秒为单位。 |
+卡片中的 `pdf`、`audio`、`symbolic` 必填，路径相对卡片所在目录解析。其余字段都有默认值：
 
-小节和谱行均从 1 开始编号。`report.json` 记录各项检查结果、阶段耗时和待确认的问题。
-`analyze --debug-images` 额外生成标注了检测结果的 PDF 调试图。报告和可复用的符号谱、PDF 检测、
-对齐与连续排版结果默认保存在 `build/` 下以 PDF 文件名（去掉扩展名）命名的目录中，可用 `--workdir`
-指定其他目录。
+```yaml
+pdf: case1.pdf
+audio: case1.mp3
+symbolic: case1.mxl
+
+modes: [switch, flow]
+preview: null
+workdir: build/case1
+out_dir: build
+debug_images: false
+
+video:
+  width: 1920
+  height: 1080
+  fps: 30
+  background: "#FAF8F1"
+  line_color: "#287D9F"
+  line_x_ratio: 0.35
+  line_width: 3
+  content_height_ratio: 0.75
+
+route:
+  spans: [[1, 2]]
+anchors:
+  anchors: [[0.0, 0.0], [8.0, 4.0]]
+staffs:
+  systems: [[1, 1, 2]]
+```
+
+- `content_height_ratio` 控制谱面高度占画面的比例；`flow` 用它决定谱面高度，`switch` 用它限制
+  最大高度。
+- `preview` 只渲染前 N 秒；`debug_images` 让分析生成 PDF 检测调试图。
+- `workdir` 和 `out_dir` 相对运行命令时的当前目录解析；`workdir` 默认是 `build/<PDF 文件名>`。
+- `route` 按演奏顺序列出小节范围；`staffs` 指定 PDF 谱行对应的小节范围。
+- `anchors` 指定演奏谱位（四分音符）对应的录音时间（秒）。
+- 未列出的校正项不做人工覆盖。`report.json` 记录检查结果、阶段耗时和待确认问题。
 
 ## 测试与验收
 

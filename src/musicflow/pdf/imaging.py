@@ -81,23 +81,6 @@ class PageRaster:
         ys = [c[1] for c in corners]
         return min(xs), min(ys), max(xs), max(ys)
 
-    def from_points(self, x: float, y: float) -> tuple[float, float]:
-        """Map PDF points to deskewed raster pixels, the inverse of :meth:`to_points`."""
-        px, py = x * self.scale_x, y * self.scale_y
-        if self.skew:
-            px, py = (
-                self.matrix[0, 0] * px + self.matrix[0, 1] * py + self.matrix[0, 2],
-                self.matrix[1, 0] * px + self.matrix[1, 1] * py + self.matrix[1, 2],
-            )
-        return px, py
-
-    def rect_from_points(self, x0: float, y0: float, x1: float, y1: float) -> tuple[float, ...]:
-        """Map an axis-aligned point rectangle to the enclosing deskewed raster rectangle."""
-        corners = [self.from_points(x, y) for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
-        xs = [c[0] for c in corners]
-        ys = [c[1] for c in corners]
-        return min(xs), min(ys), max(xs), max(ys)
-
 
 @dataclass(frozen=True, slots=True)
 class StaffLine:
@@ -397,11 +380,7 @@ def _detect_with_shares(
 ) -> StaffDetection:
     rough = find_lines(raster, band_ink_fraction=band_ink_fraction)
     space = estimate_space(rough)
-    lines = (
-        find_lines(raster, space, band_ink_fraction=band_ink_fraction)
-        if space > 0
-        else rough
-    )
+    lines = find_lines(raster, space, band_ink_fraction=band_ink_fraction) if space > 0 else rough
     if space > 0:
         lines = merge_fragments(lines, space)
         refined = estimate_space(lines)
@@ -412,9 +391,7 @@ def _detect_with_shares(
     if staves:
         widest = max(staff.x1 - staff.x0 for staff in staves)
         kept = [
-            staff
-            for staff in staves
-            if (staff.x1 - staff.x0) >= min_staff_width_fraction * widest
+            staff for staff in staves if (staff.x1 - staff.x0) >= min_staff_width_fraction * widest
         ]
         dropped = len(staves) - len(kept)
         staves = kept
@@ -423,9 +400,7 @@ def _detect_with_shares(
 
 def detect_staves(raster: PageRaster) -> StaffDetection:
     """Detect the staves of one page, using a first pass to learn the staff spacing."""
-    primary = _detect_with_shares(
-        raster, BAND_INK_FRACTION, MIN_STAFF_WIDTH_FRACTION
-    )
+    primary = _detect_with_shares(raster, BAND_INK_FRACTION, MIN_STAFF_WIDTH_FRACTION)
     recovery = _detect_with_shares(
         raster, RECOVERY_BAND_INK_FRACTION, RECOVERY_STAFF_WIDTH_FRACTION
     )
@@ -434,13 +409,9 @@ def detect_staves(raster: PageRaster) -> StaffDetection:
     extra = [
         staff
         for staff in recovery.staves
-        if all(
-            staff.bottom < other.top or staff.top > other.bottom for other in primary.staves
-        )
+        if all(staff.bottom < other.top or staff.top > other.bottom for other in primary.staves)
     ]
     if not extra:
         return primary
     staves = sorted([*primary.staves, *extra], key=lambda staff: staff.top)
-    return StaffDetection(
-        staves=staves, space=primary.space, dropped_staves=primary.dropped_staves
-    )
+    return StaffDetection(staves=staves, space=primary.space, dropped_staves=primary.dropped_staves)

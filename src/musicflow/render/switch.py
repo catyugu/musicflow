@@ -14,13 +14,14 @@ import pymupdf
 from PIL import Image
 
 from ..errors import AnalysisError, InputError, RenderError
-from ..model import Alignment, Route, Score, StaffLayout, System, VideoSpec
+from ..model import Alignment, Rect, Route, Score, StaffLayout, System, VideoSpec
 from .canvas import FrameCache, blank, paste
 from .encoder import encode, plan_timeline
 
 logger = logging.getLogger(__name__)
 
-TARGET_HEIGHT_RATIO = 0.9
+# The score keeps one scale for every system, so a short final system is not enlarged relative
+# to the pages before it.
 MAX_DPI = 300
 MIN_DPI = 72
 MARGIN_RATIO = 0.03
@@ -115,20 +116,25 @@ def plan_switch(
     )
 
 
-def _page_dpis(layout: StaffLayout, spec: VideoSpec) -> dict[int, int]:
-    """One raster DPI per page: the sharpest its systems ask for, capped for a sane bitmap."""
-    wanted: dict[int, float] = {}
-    for system in layout.systems:
-        if system.bbox.height <= 0:
-            dpi = float(MAX_DPI)
-        else:
-            dpi = TARGET_HEIGHT_RATIO * spec.height * 72.0 / system.bbox.height
-        wanted[system.page] = max(wanted.get(system.page, 0.0), min(float(MAX_DPI), dpi))
-    return {page: max(MIN_DPI, round(dpi)) for page, dpi in wanted.items()}
+def _crop_box(system: System) -> Rect:
+    margin = max(2.0, system.bbox.height * MARGIN_RATIO)
+    return system.bbox.inflate(margin, margin)
+
+
+def _content_scale(layout: StaffLayout, spec: VideoSpec) -> float:
+    boxes = [_crop_box(system) for system in layout.systems]
+    widest = max(box.width for box in boxes)
+    tallest = max(box.height for box in boxes)
+    assert widest > 0 and tallest > 0, "switch layout has an empty system"
+    return min(spec.width / widest, spec.height * spec.content_height_ratio / tallest)
+
+
+def _content_dpi(scale: float) -> int:
+    return max(MIN_DPI, min(MAX_DPI, round(scale * 72.0)))
 
 
 def _page_raster(pdf: Path, page: int, dpi: int) -> np.ndarray:
-    """Rasterise one page in memory at the DPI its systems ask for."""
+    """Rasterise one page in memory at the requested DPI."""
     try:
         with pymupdf.open(pdf) as document:
             if not 1 <= page <= document.page_count:
@@ -144,22 +150,24 @@ def _page_raster(pdf: Path, page: int, dpi: int) -> np.ndarray:
     return np.array(image, dtype=np.uint8)
 
 
-def _system_frame(image: np.ndarray, dpi: int, system: System, spec: VideoSpec) -> np.ndarray:
-    scale = dpi / 72.0
-    margin = max(2.0, system.bbox.height * MARGIN_RATIO)
-    box = system.bbox.inflate(margin, margin)
+def _system_frame(
+    image: np.ndarray, dpi: int, system: System, spec: VideoSpec, scale: float
+) -> np.ndarray:
+    box = _crop_box(system)
+    raster_scale = dpi / 72.0
     height, width = image.shape[:2]
-    x0 = max(0, math.floor(box.x0 * scale))
-    y0 = max(0, math.floor(box.y0 * scale))
-    x1 = min(width, math.ceil(box.x1 * scale))
-    y1 = min(height, math.ceil(box.y1 * scale))
+    x0 = max(0, math.floor(box.x0 * raster_scale))
+    y0 = max(0, math.floor(box.y0 * raster_scale))
+    x1 = min(width, math.ceil(box.x1 * raster_scale))
+    y1 = min(height, math.ceil(box.y1 * raster_scale))
     if x1 <= x0 or y1 <= y0:
         raise RenderError(f"system {system.index} lies outside page {system.page}")
     crop = np.ascontiguousarray(image[y0:y1, x0:x1])
 
-    target = TARGET_HEIGHT_RATIO * spec.height
-    factor = min(target / crop.shape[0], spec.width / crop.shape[1])
-    size = (max(1, round(crop.shape[1] * factor)), max(1, round(crop.shape[0] * factor)))
+    size = (
+        max(1, min(spec.width, round(box.width * scale))),
+        max(1, min(spec.height, round(box.height * scale))),
+    )
     scaled = Image.fromarray(crop).resize(size, Image.Resampling.LANCZOS)
     frame = blank(spec)
     paste(frame, np.asarray(scaled), (spec.width - size[0]) // 2, (spec.height - size[1]) // 2)
@@ -182,7 +190,8 @@ def render_switch(
     if not pdf.is_file():
         raise InputError(f"score PDF not found: {pdf}")
     plan = plan_switch(score=score, route=route, layout=layout, alignment=alignment, fps=spec.fps)
-    dpis = _page_dpis(layout, spec)
+    scale = _content_scale(layout, spec)
+    dpi = _content_dpi(scale)
     rasters = FrameCache(capacity=4)
     frames = FrameCache(capacity=4)
 
@@ -190,10 +199,11 @@ def render_switch(
         system = plan.system_at_frame(index)
 
         def build() -> np.ndarray:
-            dpi = dpis[system.page]
             image = rasters.get(system.page, lambda: _page_raster(pdf, system.page, dpi))
             # Consecutive frames reuse both the crop and its encoder pixel format.
-            return cv2.cvtColor(_system_frame(image, dpi, system, spec), cv2.COLOR_RGB2YUV_I420)
+            return cv2.cvtColor(
+                _system_frame(image, dpi, system, spec, scale), cv2.COLOR_RGB2YUV_I420
+            )
 
         return frames.get(system.index, build)
 

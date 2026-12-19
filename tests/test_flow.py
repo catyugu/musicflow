@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import pytest
 import support
+from PIL import Image
 from support import written
 
 from musicflow import model
-from musicflow.flow.layout import _measure_spans
+from musicflow.flow import raster
+from musicflow.flow.layout import _engrave, _measure_spans
 from musicflow.flow.markup import SvgDocument
 
 # A miniature of Verovio's single-system page: the inner definition-scale <svg> has its own
@@ -67,8 +69,6 @@ def test_measure_spans_follow_the_resolved_note_positions() -> None:
 
 
 def test_engrave_reads_a_musicxml_behind_a_non_ascii_path(tmp_path) -> None:
-    from musicflow.flow.layout import _engrave
-
     path = tmp_path / "曲 谱" / "written.musicxml"
     path.parent.mkdir()
     support.musicxml(path, [support.measure(1, support.note(), attributes=True)])
@@ -77,10 +77,6 @@ def test_engrave_reads_a_musicxml_behind_a_non_ascii_path(tmp_path) -> None:
 
 
 def test_tiles_preserve_an_ink_band_across_raster_boundaries(tmp_path, monkeypatch) -> None:
-    from PIL import Image
-
-    from musicflow.flow import raster
-
     monkeypatch.setattr(raster, "BAND_PIXELS", 6000)
     page = SvgDocument(
         _PAGE.replace('<g class="staff">', '<rect width="800" height="100"/><g class="staff">')

@@ -244,6 +244,18 @@ class AlignmentEvidence(Struct, frozen=True, forbid_unknown_fields=True):
     length_ratio: float
 
 
+class RouteOverride(Struct, frozen=True, forbid_unknown_fields=True):
+    spans: tuple[tuple[int, int], ...]
+
+
+class AnchorOverride(Struct, frozen=True, forbid_unknown_fields=True):
+    anchors: tuple[tuple[float, float], ...]
+
+
+class StaffOverride(Struct, frozen=True, forbid_unknown_fields=True):
+    systems: tuple[tuple[int, int, int], ...]
+
+
 class PageInfo(Struct, frozen=True, forbid_unknown_fields=True):
     number: int
     width: float
@@ -315,7 +327,7 @@ class FlowLayout(Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class VideoSpec(Struct, frozen=True, forbid_unknown_fields=True):
-    """Canvas and palette of the produced video."""
+    """Canvas, palette and content size of the produced video."""
 
     width: int = 1920
     height: int = 1080
@@ -324,11 +336,15 @@ class VideoSpec(Struct, frozen=True, forbid_unknown_fields=True):
     line_color: str = "#287D9F"
     line_x_ratio: float = 0.35
     line_width: int = 3
+    content_height_ratio: float = 0.75
 
     def __post_init__(self) -> None:
         assert self.width > 0 and self.height > 0, "video canvas is empty"
-        assert 0.0 < self.line_x_ratio < 1.0, "reading line ratio out of range"
+        assert self.width % 2 == 0 and self.height % 2 == 0, "width and height must be even"
+        assert 0.0 < self.line_x_ratio < 1.0, "line_x_ratio out of range"
+        assert 0.0 < self.content_height_ratio <= 1.0, "content_height_ratio out of range"
         assert self.fps > 0, "fps must be positive"
+        assert self.line_width > 0, "line_width must be positive"
 
     @property
     def line_x(self) -> float:

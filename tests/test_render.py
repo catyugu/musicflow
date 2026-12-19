@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from msgspec.structs import replace as replace_struct
 from PIL import Image
 from support import system, time_map, written
 
@@ -16,7 +17,7 @@ from musicflow.render.camera import CameraTrack
 from musicflow.render.canvas import rgb
 from musicflow.render.encoder import plan_timeline
 from musicflow.render.flow import _frame_source
-from musicflow.render.switch import _system_frame, plan_switch
+from musicflow.render.switch import _content_scale, _system_frame, plan_switch
 from musicflow.render.tiles import StripTiles
 from musicflow.symbolic.route import build_route
 
@@ -92,11 +93,13 @@ def test_switch_plan_follows_a_repeat_back_to_the_first_system() -> None:
 
 def test_switch_frame_paints_the_page_system() -> None:
     spec = model.VideoSpec(width=320, height=180, fps=10)
+    layout = two_system_layout()
+    scale = _content_scale(layout, spec)
     page = np.full((800, 600, 3), 255, dtype=np.uint8)
     page[118:238, 50:550] = 0
     page[470:590, 50:300] = 0
-    first = _system_frame(page, 72, two_system_layout().systems[0], spec)
-    second = _system_frame(page, 72, two_system_layout().systems[1], spec)
+    first = _system_frame(page, 72, layout.systems[0], spec, scale)
+    second = _system_frame(page, 72, layout.systems[1], spec, scale)
     assert first.shape == (180, 320, 3)
     assert np.array_equal(first[0, 0], rgb(spec.background)), "the page is centred on the paper"
     assert float(np.mean(np.all(first < 100, axis=2))) > 0.1
@@ -104,6 +107,26 @@ def test_switch_frame_paints_the_page_system() -> None:
     assert np.abs(first.astype(int) - second.astype(int)).mean() > 1.0, (
         "each system must compose from its own region of the page"
     )
+
+
+def test_short_system_keeps_the_staff_scale_of_the_widest_system() -> None:
+    spec = model.VideoSpec(width=320, height=180, fps=10)
+    layout = two_system_layout()
+    short = replace_struct(layout.systems[1], bbox=model.Rect(80.0, 470.0, 320.0, 590.0))
+    layout = replace_struct(layout, systems=(layout.systems[0], short))
+    scale = _content_scale(layout, spec)
+    assert scale == pytest.approx(spec.width / (480.0 + 2 * 3.6))
+    page = np.full((800, 600, 3), 255, dtype=np.uint8)
+    page[118:238, 50:550] = 0
+    page[470:590, 80:320] = 0
+    first = _system_frame(page, 72, layout.systems[0], spec, scale)
+    second = _system_frame(page, 72, short, spec, scale)
+
+    def dark_width(frame: np.ndarray) -> int:
+        columns = np.flatnonzero(np.all(frame < 100, axis=2).any(axis=0))
+        return int(columns[-1] - columns[0] + 1)
+
+    assert dark_width(second) == pytest.approx(dark_width(first) / 2, rel=0.05)
 
 
 def test_flow_frame_moves_the_strip_past_the_reading_line(tmp_path: Path) -> None:

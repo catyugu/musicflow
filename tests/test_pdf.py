@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
+import cv2
+import msgspec
+import numpy as np
 import pytest
 
 from musicflow import model
 from musicflow.errors import AnalysisError, InputError
 from musicflow.pdf import bind_measures
+from musicflow.pdf.imaging import PageRaster, Staff, StaffLine, detect_staves
+from musicflow.pdf.systems import group_systems
 
 
 def synthetic_layout(
@@ -74,46 +76,35 @@ def test_binding_requires_the_ranges_to_tile_the_score() -> None:
     with pytest.raises(AnalysisError) as raised:
         bind_measures(synthetic_layout([3, 3, 3]), synthetic_score(8))
     message = str(raised.value)
-    assert "9 measures" in message and "8" in message and "--staffs" in message
+    assert "9 measures" in message and "8" in message and "staff override" in message
     with pytest.raises(AnalysisError, match="system 2 covers no measures"):
         bind_measures(synthetic_layout([2, 0, 2]), synthetic_score(4))
 
 
-def test_override_repairs_a_layout_without_barline_evidence(tmp_path: Path) -> None:
-    path = tmp_path / "override.json"
-    path.write_text(json.dumps({"systems": [[2, 3, 3]]}), encoding="utf-8")
-    bound = bind_measures(synthetic_layout([2, 0, 2]), synthetic_score(5), override=path)
+def test_override_repairs_a_layout_without_barline_evidence() -> None:
+    bound = bind_measures(
+        synthetic_layout([2, 0, 2]),
+        synthetic_score(5),
+        override=model.StaffOverride(systems=((2, 3, 3),)),
+    )
     assert ranges(bound) == [(1, 2), (3, 3), (4, 5)]
     assert any("overridden" in line for line in bound.unconfirmed)
 
 
-def test_override_rejects_malformed_files(tmp_path: Path) -> None:
+def test_override_rejects_invalid_ranges() -> None:
     layout, score = synthetic_layout([2, 2, 2]), synthetic_score(6)
-    path = tmp_path / "override.json"
-    payloads = [
-        "{not json",
-        json.dumps({"nothing": []}),
-        json.dumps({"systems": [[9, 1, 2]]}),
-        json.dumps({"systems": [[1, 3, 2]]}),
-        json.dumps({"systems": [[1, 1, 3], [2, 2, 4]]}),
-        json.dumps({"systems": [[1, 1.5, 3]]}),
-        json.dumps({"systems": [[1, 1, 3], [1, 4, 6]]}),
-    ]
-    for payload in payloads:
-        path.write_text(payload, encoding="utf-8")
+    payloads = (
+        model.StaffOverride(systems=((9, 1, 2),)),
+        model.StaffOverride(systems=((1, 3, 2),)),
+        model.StaffOverride(systems=((1, 1, 3), (2, 2, 4))),
+        model.StaffOverride(systems=((1, 1, 3), (1, 4, 6))),
+    )
+    for override in payloads:
         with pytest.raises(InputError):
-            bind_measures(layout, score, override=path)
-    with pytest.raises(InputError):
-        bind_measures(layout, score, override=tmp_path / "absent.json")
+            bind_measures(layout, score, override=override)
 
 
 def test_grouping_keeps_aligned_multi_staff_systems_apart() -> None:
-    import cv2
-    import numpy as np
-
-    from musicflow.pdf.imaging import PageRaster, Staff, StaffLine
-    from musicflow.pdf.systems import group_systems
-
     ink = np.zeros((400, 300), dtype=np.uint8)
 
     def staff(top: float) -> Staff:
@@ -137,11 +128,6 @@ def test_grouping_keeps_aligned_multi_staff_systems_apart() -> None:
 
 
 def test_short_final_system_survives_its_width() -> None:
-    import cv2
-    import numpy as np
-
-    from musicflow.pdf.imaging import PageRaster, detect_staves
-
     ink = np.zeros((300, 1000), dtype=np.uint8)
     for top in (20, 80):
         for line in range(5):
@@ -159,12 +145,6 @@ def test_short_final_system_survives_its_width() -> None:
 
 
 def test_deskewed_pdf_coordinates_are_serializable() -> None:
-    import cv2
-    import msgspec
-    import numpy as np
-
-    from musicflow.pdf.imaging import PageRaster
-
     image = np.zeros((20, 20), dtype=np.uint8)
     raster = PageRaster(
         1, image, image, cv2.getRotationMatrix2D((10, 10), 0.5, 1.0), 1, 1, 20, 20, 0.5

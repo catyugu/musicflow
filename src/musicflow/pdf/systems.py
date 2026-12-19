@@ -49,16 +49,11 @@ STRONG_AGREEMENT = 0.75
 EXTENDED_GAP_HEIGHTS = 3.6
 #: A multi-staff group's barlines must agree with the system's barlines at least this well.
 MIN_BARLINE_AGREEMENT = 0.5
-#: Vertical and horizontal padding of a system box, in staff spaces.
-PAD_TOP_SPACES = 3.0
-PAD_BOTTOM_SPACES = 4.0
-PAD_SIDE_SPACES = 1.5
-#: Whitespace, in staff spaces, that a system box may bridge while collecting its own ink: pedal
-#: marks and dynamics sit well below the last staff line, and tempo marks can stand a similar
-#: distance above the first one.
-BOX_GAP_SPACES = 3.0
-#: A pixel darker than this share of the paper level is ink for crop clearance.
-PAPER_INK_SHARE = 0.35
+#: Padding of a system box: enough for ledger lines and tempo marks above, pedal marks and
+#: dynamics below, and a brace or bracket to the side.
+PAD_TOP_SPACES = 8.5
+PAD_BOTTOM_SPACES = 7.0
+PAD_SIDE_SPACES = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,103 +395,6 @@ def system_barlines(raster: PageRaster, system: list[Group], space: float) -> li
     return _cluster(best, BARLINE_CLUSTER * space)
 
 
-def _ink_profile(raster: PageRaster, x0: int, x1: int) -> np.ndarray:
-    """Ink pixels per row inside a column range."""
-    x0 = max(0, x0)
-    x1 = max(x0 + 1, min(raster.ink.shape[1], x1))
-    return raster.ink[:, x0:x1].sum(axis=1)
-
-
-def _grow_vertical(
-    profile: np.ndarray, start: int, step: int, limit: int, gap_rows: int, threshold: int
-) -> int:
-    """Walk from ``start`` in ``step`` direction while ink keeps appearing within ``gap_rows``."""
-    empty = 0
-    row = start
-    last = start
-    while 0 <= row < len(profile) and (row - start) * step < limit:
-        if profile[row] > threshold:
-            empty = 0
-            last = row
-        else:
-            empty += 1
-            if empty >= gap_rows:
-                break
-        row += step
-    return last
-
-
-def _grow_horizontal(
-    raster: PageRaster, y0: int, y1: int, start: int, step: int, limit: int, gap_columns: int
-) -> int:
-    """Walk columns from ``start`` while the band still holds ink within ``gap_columns``."""
-    height = raster.ink.shape[1]
-    if height == 0:
-        return start
-    band = raster.ink[y0:y1]
-    if band.size == 0:
-        return start
-    empty = 0
-    column = start
-    last = start
-    while 0 <= column < height and (column - start) * step < limit:
-        if band[:, column].any():
-            empty = 0
-            last = column
-        else:
-            empty += 1
-            if empty >= gap_columns:
-                break
-        column += step
-    return last
-
-
-def _clear_bounds(
-    raster: PageRaster,
-    x0: int,
-    y0: int,
-    x1: int,
-    y1: int,
-    top: int,
-    bottom: int,
-    threshold: float,
-    band: int = 2,
-    steps: int = 96,
-) -> tuple[int, int, int, int]:
-    """Expand a half-open box until its outer ``band`` pixels are free of dark ink.
-
-    Growing to the whitespace around the ink is what makes the crop safe: the box may not end on an
-    accented note, a dynamic or a brace. ``top``/``bottom`` bound the growth so a box never reaches
-    into the neighbouring system.
-    """
-    width = raster.ink.shape[1]
-    for _ in range(steps):
-        changed = False
-        if y0 > top and (raster.gray[y0 : y0 + band, x0:x1] < threshold).any():
-            y0 -= 1
-            changed = True
-        if (
-            y1 < bottom
-            and y1 - band >= y0
-            and (raster.gray[y1 - band : y1, x0:x1] < threshold).any()
-        ):
-            y1 += 1
-            changed = True
-        if x0 > 0 and (raster.gray[y0:y1, x0 : x0 + band] < threshold).any():
-            x0 -= 1
-            changed = True
-        if (
-            x1 < width
-            and x1 - band >= x0
-            and (raster.gray[y0:y1, x1 - band : x1] < threshold).any()
-        ):
-            x1 += 1
-            changed = True
-        if not changed:
-            break
-    return x0, y0, x1, y1
-
-
 def _blank_bands(
     profile: np.ndarray, rows: range, threshold: int, lower: int
 ) -> list[tuple[int, int, int]]:
@@ -513,13 +411,7 @@ def _blank_bands(
 def _gap_splits(
     raster: PageRaster, unions: list[tuple[float, float]], spans: list[tuple[float, float]]
 ) -> list[tuple[int, int]]:
-    """Rows where consecutive systems' boxes separate, as ``(upper end, lower start)``.
-
-    Between two systems there is usually a blank band narrower than :data:`BOX_GAP_SPACES`, so the
-    vertical walk alone cannot tell where one system's decoration ends and the next one's begins.
-    The widest blank band between their staves is the split, keeping two blank rows on each side so
-    no crop ends on an accent or a dynamic.
-    """
+    """Rows where consecutive systems' boxes separate, as ``(upper end, lower start)``."""
     splits: list[tuple[int, int]] = []
     for index in range(len(unions) - 1):
         upper = int(np.floor(unions[index][1]))
@@ -564,71 +456,28 @@ def system_boxes(
     """Bounding boxes, barlines and measure counts for the systems of one page."""
     width = raster.ink.shape[1]
     height = raster.ink.shape[0]
-    gap_rows = max(3, round(BOX_GAP_SPACES * space))
     geometries: list[SystemGeometry] = []
     system_staves = [
         tuple(staff for group in system for staff in group.staves) for system in systems
     ]
-    unions = []
-    spans = []
-    for staves in system_staves:
-        unions.append(
-            (
-                min(staff.top for staff in staves),
-                max(staff.bottom for staff in staves),
-            )
-        )
-        spans.append(
-            (
-                min(staff.x0 for staff in staves),
-                max(staff.x1 for staff in staves),
-            )
-        )
+    unions = [
+        (min(staff.top for staff in staves), max(staff.bottom for staff in staves))
+        for staves in system_staves
+    ]
+    spans = [
+        (min(staff.x0 for staff in staves), max(staff.x1 for staff in staves))
+        for staves in system_staves
+    ]
     splits = _gap_splits(raster, unions, spans)
-    clear_threshold = PAPER_INK_SHARE * (float(np.percentile(raster.gray, 90)) or 255.0)
     for index, (system, staves) in enumerate(zip(systems, system_staves, strict=True)):
         top, bottom = unions[index]
         x0, x1 = spans[index]
-        columns0 = int(max(0, x0 - PAD_SIDE_SPACES * space))
-        columns1 = int(min(width, x1 + PAD_SIDE_SPACES * space))
-        pad = max(2, round(0.2 * space))
-        # A brace or bracket sits left of the staff lines but is part of the system; page furniture
-        # (instrument names) is separated from it by a wider blank, which the gap stops at. The
-        # horizontal extent is settled first so the vertical walk covers the same columns.
-        side_gap = max(1, round(0.35 * space))
-        side_limit = round(4.0 * space)
-        band = (
-            max(0, int(np.floor(top))),
-            min(height, int(np.ceil(bottom)) + 1),
-        )
-        left = _grow_horizontal(raster, band[0], band[1], columns0, -1, side_limit, side_gap)
-        right = _grow_horizontal(raster, band[0], band[1], columns1, 1, side_limit, side_gap)
-        left = max(0, left - pad)
-        right = min(width, right + pad)
-        profile = _ink_profile(raster, left, right)
-        threshold = max(1, round(0.002 * (right - left)))
         top_limit = splits[index - 1][1] if index else 0
         bottom_limit = splits[index][0] if index < len(splits) else height
-        # The top edge of the first system has no neighbour to stop the walk at, so page furniture
-        # could chain into the band: a title sits far above the first staff. Capping that one edge
-        # keeps the title out without cutting any stave.
-        if index == 0:
-            upper_limit = int(PAD_TOP_SPACES * space) + gap_rows
-        else:
-            upper_limit = max(int(PAD_TOP_SPACES * space) + gap_rows, int(top) - top_limit)
-        lower_limit = max(int(PAD_BOTTOM_SPACES * space) + gap_rows, bottom_limit - int(bottom))
-        y0 = _grow_vertical(profile, int(np.floor(top)), -1, upper_limit, gap_rows, threshold)
-        y1 = _grow_vertical(profile, int(np.ceil(bottom)), 1, lower_limit, gap_rows, threshold)
-        left, y0, right, y1 = _clear_bounds(
-            raster,
-            left,
-            max(top_limit, min(y0 - pad, bottom_limit - 2)),
-            right,
-            min(bottom_limit, max(y1 + pad, top_limit + 2)),
-            top_limit,
-            bottom_limit,
-            clear_threshold,
-        )
+        left = max(0, int(np.floor(x0 - PAD_SIDE_SPACES * space)))
+        right = min(width, int(np.ceil(x1 + PAD_SIDE_SPACES * space)))
+        y0 = max(top_limit, int(np.floor(top - PAD_TOP_SPACES * space)))
+        y1 = min(bottom_limit, int(np.ceil(bottom + PAD_BOTTOM_SPACES * space)))
         barlines = system_barlines(raster, system, space)
         edge = x0 + LEADING_EDGE_SPACES * space
         counted = tuple(barline for barline in barlines if barline > edge)

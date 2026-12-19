@@ -3,70 +3,25 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import sys
 from pathlib import Path
 
-from .errors import EXIT_OK, MusicFlowError, UsageError
-from .model import VideoSpec
+from . import card, pipeline, workdir
+from .errors import EXIT_OK, InputError, MusicFlowError
 
 logger = logging.getLogger("musicflow")
 
 EXIT_BATCH_FAILURE = 1
 
 
-def _configure_logging(verbosity: int, quiet: bool) -> None:
-    if quiet:
-        level = logging.WARNING
-    elif verbosity >= 2:
-        level = logging.DEBUG
-    else:
-        level = logging.INFO
+def _configure_logging() -> None:
     logging.basicConfig(
-        level=level,
+        level=logging.INFO,
         format="%(levelname)-7s %(name)s: %(message)s",
         stream=sys.stderr,
         force=True,
     )
-
-
-def _parse_size(text: str) -> tuple[int, int]:
-    parts = text.lower().split("x")
-    if len(parts) != 2 or not all(part.strip().isdigit() for part in parts):
-        raise UsageError(f"--size expects WIDTHxHEIGHT, got {text!r}")
-    width, height = (int(part) for part in parts)
-    if width < 320 or height < 240:
-        raise UsageError("--size must be at least 320x240")
-    if width % 2 or height % 2:
-        raise UsageError("--size must use even numbers for yuv420p encoding")
-    return width, height
-
-
-def _video_spec(args: argparse.Namespace) -> VideoSpec:
-    return VideoSpec(
-        width=args.width,
-        height=args.height,
-        fps=args.fps,
-        line_x_ratio=args.line_x,
-    )
-
-
-def _inputs(args: argparse.Namespace):
-    from . import pipeline
-
-    return pipeline.Inputs(
-        pdf=Path(args.pdf),
-        audio=Path(args.audio),
-        symbolic=Path(args.symbolic),
-        route_override=Path(args.route) if args.route else None,
-        anchors=Path(args.anchors) if args.anchors else None,
-        staff_override=Path(args.staffs) if args.staffs else None,
-    )
-
-
-def _workspace(args: argparse.Namespace) -> Path:
-    return Path(args.workdir) if args.workdir else Path("build") / Path(args.pdf).stem
 
 
 def _print_report(report: dict) -> None:
@@ -91,63 +46,66 @@ def _print_report(report: dict) -> None:
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
-    from . import pipeline, workdir
-
-    inputs = _inputs(args)
-    workspace = workdir.Workspace(_workspace(args))
+    work = card.read_card(Path(args.card))
+    workspace = workdir.Workspace(work.workdir)
     pipeline.analyze(
-        inputs,
+        work.inputs,
         workspace,
-        spec=_video_spec(args),
-        with_flow=args.with_flow,
-        debug_images=args.debug_images,
+        spec=work.spec,
+        with_pdf="switch" in work.modes,
+        with_flow="flow" in work.modes,
+        debug_images=work.debug_images,
     )
     report_path = workspace.root / pipeline.REPORT_NAME
-    report = workdir.read_json(report_path)
-    if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=1))
-    else:
-        _print_report(report)
-        print(f"report           {report_path}")
+    _print_report(workdir.read_json(report_path))
+    print(f"report           {report_path}")
     return EXIT_OK
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
-    from . import pipeline, workdir
-
-    inputs = _inputs(args)
-    workspace = workdir.Workspace(_workspace(args))
-    out = Path(args.out) if args.out else Path("build") / f"{Path(args.pdf).stem}.{args.mode}.mp4"
-    spec = _video_spec(args)
+    work = card.read_card(Path(args.card))
     analysis = pipeline.analyze(
-        inputs, workspace, spec=spec, with_pdf=args.mode == "switch", with_flow=args.mode == "flow"
+        work.inputs,
+        workdir.Workspace(work.workdir),
+        spec=work.spec,
+        with_pdf="switch" in work.modes,
+        with_flow="flow" in work.modes,
     )
-    produced = pipeline.render(
-        inputs,
-        mode=args.mode,
-        out=out,
-        spec=spec,
-        analysis=analysis,
-        preview=args.preview,
-    )
-    print(f"video            {produced}")
+    for mode in work.modes:
+        out = work.out_dir / f"{work.inputs.pdf.stem}.{mode}.mp4"
+        produced = pipeline.render(
+            work.inputs,
+            mode=mode,
+            out=out,
+            spec=work.spec,
+            analysis=analysis,
+            preview=work.preview,
+        )
+        print(f"video            {produced}")
     return EXIT_OK
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:
-    from . import pipeline
-
-    modes = tuple(dict.fromkeys(part.strip() for part in args.modes.split(",") if part.strip()))
-    if not modes or set(modes) - {"switch", "flow"}:
-        raise UsageError("--modes expects switch, flow or switch,flow")
-    records = pipeline.batch(
-        Path(args.corpus),
-        Path(args.out),
-        modes=modes,
-        spec=_video_spec(args),
-        preview=args.preview,
-        jobs=args.jobs,
-    )
+    failed: list[dict] = []
+    tasks: list[pipeline.BatchTask] = []
+    for path in card.find_cards(Path(args.corpus)):
+        try:
+            work = card.read_card(path)
+        except InputError as error:
+            failed.append({"case": path.parent.name, "mode": "-", "ok": False, "error": str(error)})
+            continue
+        tasks.append(
+            pipeline.BatchTask(
+                case=work.name,
+                inputs=work.inputs,
+                out_dir=work.out_dir,
+                workdir=work.workdir,
+                spec=work.spec,
+                preview=work.preview,
+                modes=work.modes,
+            )
+        )
+    records = failed + pipeline.batch(tasks)
     failures = 0
     for record in records:
         status = "ok  " if record["ok"] else "FAIL"
@@ -160,66 +118,25 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     return EXIT_BATCH_FAILURE if failures else EXIT_OK
 
 
-def _add_input_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--pdf", required=True, help="original PDF score")
-    parser.add_argument("--audio", required=True, help="recording of the performance")
-    parser.add_argument("--symbolic", required=True, help="MusicXML or MXL of the same music")
-    parser.add_argument("--workdir", help="run directory (default: build/<pdf stem>)")
-    parser.add_argument("--route", help="JSON route override (performance order per measure)")
-    parser.add_argument("--anchors", help="JSON manual score-to-audio anchors")
-    parser.add_argument("--staffs", help="JSON manual PDF-system to measure-range override")
-
-
-def _add_video_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--size", default="1920x1080", help="canvas size, e.g. 1920x1080")
-    parser.add_argument("--fps", type=int, default=30, help="frame rate")
-    parser.add_argument(
-        "--line-x", type=float, default=0.35, help="reading line position as a width ratio"
-    )
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="musicflow",
         description="Turn a PDF score, a recording and a symbolic score into a score-sync video.",
     )
-    parser.add_argument("-v", "--verbose", action="count", default=0, help="increase log detail")
-    parser.add_argument("-q", "--quiet", action="store_true", help="log warnings and errors only")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     analyze = subparsers.add_parser(
         "analyze", help="run the analysis stages and write diagnostics without rendering"
     )
-    _add_input_arguments(analyze)
-    _add_video_arguments(analyze)
-    analyze.add_argument("--json", action="store_true", help="print the full analysis as JSON")
-    analyze.add_argument(
-        "--with-flow", action="store_true", help="also engrave the continuous flow layout"
-    )
-    analyze.add_argument(
-        "--debug-images", action="store_true", help="write the PDF detection diagnostic bitmaps"
-    )
+    analyze.add_argument("card", help="YAML input card")
     analyze.set_defaults(handler=_cmd_analyze)
 
-    render = subparsers.add_parser("render", help="produce a score-sync MP4")
-    _add_input_arguments(render)
-    _add_video_arguments(render)
-    render.add_argument("--mode", required=True, choices=("switch", "flow"))
-    render.add_argument("--out", help="output MP4 (default: build/<pdf stem>.<mode>.mp4)")
-    render.add_argument(
-        "--preview", type=float, default=None, help="render only the first N seconds"
-    )
+    render = subparsers.add_parser("render", help="render the modes listed in the input card")
+    render.add_argument("card", help="YAML input card")
     render.set_defaults(handler=_cmd_render)
 
-    batch = subparsers.add_parser("batch", help="render every case of a corpus directory")
-    batch.add_argument("corpus", help="directory holding one subdirectory per work")
-    batch.add_argument("--out", required=True, help="output directory for videos and run dirs")
-    batch.add_argument("--modes", default="switch,flow", help="comma separated modes to render")
-    _add_video_arguments(batch)
-    batch.add_argument(
-        "--preview", type=float, default=None, help="render only the first N seconds"
-    )
-    batch.add_argument("--jobs", type=int, default=1, help="parallel case workers")
+    batch = subparsers.add_parser("batch", help="render every case directory of a corpus")
+    batch.add_argument("corpus", help="directory holding one card.yaml per case subdirectory")
     batch.set_defaults(handler=_cmd_batch)
 
     return parser
@@ -228,9 +145,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    _configure_logging(args.verbose, args.quiet)
+    _configure_logging()
     try:
-        args.width, args.height = _parse_size(args.size)
         return int(args.handler(args))
     except MusicFlowError as error:
         print(f"musicflow: {error}", file=sys.stderr)
