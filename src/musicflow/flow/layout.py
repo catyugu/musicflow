@@ -44,7 +44,9 @@ _OPTIONS: dict[str, object] = {
 def _engrave(source: Path) -> SvgDocument:
     toolkit = verovio.toolkit()
     toolkit.setOptions({**_OPTIONS, "xmlIdSeed": ID_SEED})
-    if not toolkit.loadFile(str(source.resolve())):
+    # loadFile goes through a narrow C++ path, so a non-ASCII directory name on Windows makes the
+    # import fail before any markup exists; the importer handles the same bytes fed as text.
+    if not toolkit.loadData(source.read_text(encoding="utf-8")):
         raise InputError(f"Verovio cannot read the written MusicXML: {source}")
     page_count = toolkit.getPageCount()
     if page_count != 1:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+import support
 from support import written
 
 from musicflow import model
@@ -63,6 +64,16 @@ def test_measure_spans_follow_the_resolved_note_positions() -> None:
     assert spans == ((1, 8.0, 288.0), (3, 288.0, 388.0), (4, 388.0, 500.0))
     clamped = _measure_spans(score, {"mf-000004": 5.0}, model.Rect(0.0, 0.0, 60.0, 10.0), 12.0)
     assert clamped == ((4, 0.0, 60.0),), "a pad must not start a span left of the strip"
+
+
+def test_engrave_reads_a_musicxml_behind_a_non_ascii_path(tmp_path) -> None:
+    from musicflow.flow.layout import _engrave
+
+    path = tmp_path / "曲 谱" / "written.musicxml"
+    path.parent.mkdir()
+    support.musicxml(path, [support.measure(1, support.note(), attributes=True)])
+    page = _engrave(path)
+    assert page.width > 0 and page.height > 0
 
 
 def test_tiles_preserve_an_ink_band_across_raster_boundaries(tmp_path, monkeypatch) -> None:

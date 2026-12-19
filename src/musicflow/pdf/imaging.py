@@ -44,6 +44,10 @@ SPACING_TOLERANCE = (0.65, 1.45)
 SPACING_SPREAD = 0.5
 #: Staves narrower than this share of the widest staff on the page are noise.
 MIN_STAFF_WIDTH_FRACTION = 0.45
+#: A short final system can fall below both global shares; a recovery pass at these lower
+#: shares only adds staves that do not overlap any staff the primary pass kept.
+RECOVERY_BAND_INK_FRACTION = 0.20
+RECOVERY_STAFF_WIDTH_FRACTION = 0.20
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,7 +265,9 @@ def _estimate_skew(gray: np.ndarray) -> float:
     return float(fine[int(np.argmax([score(float(a)) for a in fine]))])
 
 
-def find_lines(raster: PageRaster, space: float | None = None) -> list[StaffLine]:
+def find_lines(
+    raster: PageRaster, space: float | None = None, *, band_ink_fraction: float = BAND_INK_FRACTION
+) -> list[StaffLine]:
     """Staff-line candidates as row bands of long horizontal runs, top to bottom."""
     width = raster.ink.shape[1]
     close = 5 if space is None else round(1.3 * space)
@@ -278,7 +284,7 @@ def find_lines(raster: PageRaster, space: float | None = None) -> list[StaffLine
     if peak == 0:
         logger.debug("page %d: no horizontal runs", raster.number)
         return []
-    threshold = BAND_INK_FRACTION * peak
+    threshold = band_ink_fraction * peak
     lines: list[StaffLine] = []
     for y0, y1 in runs(counts >= threshold):
         rows = opened[y0 : y1 + 1]
@@ -386,11 +392,16 @@ def group_staves(lines: list[StaffLine], space: float) -> list[Staff]:
     return staves
 
 
-def detect_staves(raster: PageRaster) -> StaffDetection:
-    """Detect the staves of one page, using a first pass to learn the staff spacing."""
-    rough = find_lines(raster)
+def _detect_with_shares(
+    raster: PageRaster, band_ink_fraction: float, min_staff_width_fraction: float
+) -> StaffDetection:
+    rough = find_lines(raster, band_ink_fraction=band_ink_fraction)
     space = estimate_space(rough)
-    lines = find_lines(raster, space) if space > 0 else rough
+    lines = (
+        find_lines(raster, space, band_ink_fraction=band_ink_fraction)
+        if space > 0
+        else rough
+    )
     if space > 0:
         lines = merge_fragments(lines, space)
         refined = estimate_space(lines)
@@ -401,8 +412,35 @@ def detect_staves(raster: PageRaster) -> StaffDetection:
     if staves:
         widest = max(staff.x1 - staff.x0 for staff in staves)
         kept = [
-            staff for staff in staves if (staff.x1 - staff.x0) >= MIN_STAFF_WIDTH_FRACTION * widest
+            staff
+            for staff in staves
+            if (staff.x1 - staff.x0) >= min_staff_width_fraction * widest
         ]
         dropped = len(staves) - len(kept)
         staves = kept
     return StaffDetection(staves=staves, space=space, dropped_staves=dropped)
+
+
+def detect_staves(raster: PageRaster) -> StaffDetection:
+    """Detect the staves of one page, using a first pass to learn the staff spacing."""
+    primary = _detect_with_shares(
+        raster, BAND_INK_FRACTION, MIN_STAFF_WIDTH_FRACTION
+    )
+    recovery = _detect_with_shares(
+        raster, RECOVERY_BAND_INK_FRACTION, RECOVERY_STAFF_WIDTH_FRACTION
+    )
+    if not primary.staves:
+        return recovery
+    extra = [
+        staff
+        for staff in recovery.staves
+        if all(
+            staff.bottom < other.top or staff.top > other.bottom for other in primary.staves
+        )
+    ]
+    if not extra:
+        return primary
+    staves = sorted([*primary.staves, *extra], key=lambda staff: staff.top)
+    return StaffDetection(
+        staves=staves, space=primary.space, dropped_staves=primary.dropped_staves
+    )

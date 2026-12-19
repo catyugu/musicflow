@@ -54,8 +54,9 @@ PAD_TOP_SPACES = 3.0
 PAD_BOTTOM_SPACES = 4.0
 PAD_SIDE_SPACES = 1.5
 #: Whitespace, in staff spaces, that a system box may bridge while collecting its own ink: pedal
-#: marks and dynamics sit well below the last staff line.
-BOX_GAP_SPACES = 2.5
+#: marks and dynamics sit well below the last staff line, and tempo marks can stand a similar
+#: distance above the first one.
+BOX_GAP_SPACES = 3.0
 #: A pixel darker than this share of the paper level is ink for crop clearance.
 PAPER_INK_SHARE = 0.35
 
@@ -305,7 +306,7 @@ def group_systems(
     for upper, lower in itertools.pairwise(staves):
         gap = lower.top - upper.bottom
         if (
-            gap <= MAX_GAP_HEIGHTS * min(upper.height, lower.height)
+            gap <= EXTENDED_GAP_HEIGHTS * min(upper.height, lower.height)
             and _overlap(upper, lower)
             and len(crossing_columns(raster, upper, lower, space)) >= 2
         ):
@@ -327,6 +328,11 @@ def group_systems(
         ratio = (lower.top - upper.bottom) / min(upper.height, lower.height)
         ratios.append(ratio)
         if not _overlap(upper, lower) or ratio > EXTENDED_GAP_HEIGHTS:
+            links.append(False)
+            continue
+        if len(upper.staves) > 1 and len(lower.staves) > 1:
+            # Each group already spans a complete set of staves, and separate systems of equal
+            # width align their barlines too, so alignment alone cannot join two of them.
             links.append(False)
             continue
         if upper.barlines and lower.barlines:

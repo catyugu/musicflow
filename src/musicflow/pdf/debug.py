@@ -61,8 +61,13 @@ def _write(path: Path, image) -> Path | None:
         if image.size == 0:
             logger.debug("empty diagnostic image: %s", path)
             return None
+        success, encoded = cv2.imencode(path.suffix or ".png", image)
+        if not success:
+            logger.warning("cannot encode diagnostic image %s", path)
+            return None
+        # imwrite takes a narrow path and fails silently on non-ASCII Windows directories.
         path.parent.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(path), image)
+        path.write_bytes(encoded.tobytes())
     except (cv2.error, OSError) as error:
         logger.warning("cannot write diagnostic image %s: %s", path, error)
         return None

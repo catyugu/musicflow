@@ -107,6 +107,57 @@ def test_override_rejects_malformed_files(tmp_path: Path) -> None:
         bind_measures(layout, score, override=tmp_path / "absent.json")
 
 
+def test_grouping_keeps_aligned_multi_staff_systems_apart() -> None:
+    import cv2
+    import numpy as np
+
+    from musicflow.pdf.imaging import PageRaster, Staff, StaffLine
+    from musicflow.pdf.systems import group_systems
+
+    ink = np.zeros((400, 300), dtype=np.uint8)
+
+    def staff(top: float) -> Staff:
+        lines = tuple(
+            StaffLine(y, y, 20.0, 280.0) for y in (top + 10.0 * index for index in range(5))
+        )
+        return Staff(lines, 20.0, 280.0)
+
+    staves = [staff(20.0), staff(100.0), staff(220.0), staff(300.0)]
+    for top, bottom in ((20, 140), (220, 340)):
+        ink[top + 3 : bottom - 2, 100] = 1
+        ink[top + 3 : bottom - 2, 200] = 1
+        for item in (staves[0 if top == 20 else 2], staves[1 if top == 20 else 3]):
+            for line in item.lines:
+                ink[int(line.y0), 20:281] = 1
+    raster = PageRaster(
+        1, ink, ink, cv2.getRotationMatrix2D((150, 200), 0.0, 1.0), 1.0, 1.0, 300.0, 400.0
+    )
+    systems = group_systems(raster, staves, 10.0, single_staff=False)
+    assert [[len(group.staves) for group in system] for system in systems] == [[2], [2]]
+
+
+def test_short_final_system_survives_its_width() -> None:
+    import cv2
+    import numpy as np
+
+    from musicflow.pdf.imaging import PageRaster, detect_staves
+
+    ink = np.zeros((300, 1000), dtype=np.uint8)
+    for top in (20, 80):
+        for line in range(5):
+            ink[top + 10 * line, 20:820] = 1
+    for top in (180, 240):
+        for line in range(5):
+            ink[top + 10 * line, 20:220] = 1
+    raster = PageRaster(
+        1, ink, ink, cv2.getRotationMatrix2D((500, 130), 0.0, 1.0), 1.0, 1.0, 1000.0, 260.0
+    )
+    detection = detect_staves(raster)
+    widths = sorted(round(staff.x1 - staff.x0) for staff in detection.staves)
+    assert len(widths) == 4
+    assert widths[0] == pytest.approx(200, abs=1) and widths[-1] == pytest.approx(800, abs=1)
+
+
 def test_deskewed_pdf_coordinates_are_serializable() -> None:
     import cv2
     import msgspec
